@@ -1,0 +1,9 @@
+# Kiro settings with sensitive data
+.kiro/settings/
+
+# Environment variables
+.env
+.env.local
+
+# Git
+.git/
