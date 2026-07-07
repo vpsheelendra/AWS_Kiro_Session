@@ -1,28 +1,34 @@
 # Design Document: Vehicle Diagnostic Assistant
 
+> **Note on Steering File Alignment**: This design document is aligned with the `tech.md` steering file which specifies AWS serverless architecture with Python 3.12+, DynamoDB, and Amazon Bedrock. There is a discrepancy with `product.md` which mentions TypeScript/Node.js/PostgreSQL. This design follows the tech.md standards as the authoritative source for the AWS implementation.
+
 ## Overview
 
 The Vehicle Diagnostic Assistant is a serverless, event-driven backend service built on AWS that provides an AI-powered conversational diagnostic experience. Customers describe vehicle symptoms through a REST API (Amazon API Gateway), optionally provide vehicle context (make, model, year), and receive a structured diagnosis. Each diagnosis creates a conversational session supporting up to 20 follow-up questions for iterative refinement.
 
 The system is designed as a session-based API layer backed by:
-- **Amazon Bedrock** (Nova Lite) for AI diagnosis generation with guardrails
+- **Amazon Bedrock** (Nova or Llama models) for AI diagnosis generation with mandatory guardrails
 - **Amazon DynamoDB** (single-table design) for session, message, and report persistence
 - **Amazon Cognito** for OAuth2/JWT authentication
 - **Amazon EventBridge** for async event processing with DynamoDB fallback
-- **AWS Lambda** (Python 3.11) for compute with structured JSON logging and correlation IDs
-- **Amazon SQS** for event consumption with idempotent processing
+- **AWS Lambda** (Python 3.12+) for compute with structured JSON logging and correlation IDs
+- **Amazon SQS** for event consumption with idempotent processing and DLQ
 - **AWS CloudFormation** for infrastructure as code
+- **AWS X-Ray** for distributed tracing
+- **Amazon CloudWatch** for monitoring and alerting
 
 ### Key Design Decisions
 
 1. **Conversational Sessions**: Each diagnosis creates a session that supports follow-up questions (max 20), enabling iterative diagnosis refinement without starting over.
-2. **Python 3.11 with Boto3**: Provides native AWS SDK integration, type hints via `dict[str, Any]` syntax, and dataclass-based models.
+2. **Python 3.12+ with Boto3**: Provides native AWS SDK integration, modern type hints, and dataclass-based models. Strictly enforced per tech standards.
 3. **AWS Serverless Architecture**: Lambda + API Gateway provides auto-scaling, pay-per-use, and zero infrastructure management.
-4. **Amazon Bedrock with Circuit Breaker**: 30-second timeout, 3 retries with exponential backoff + jitter, circuit breaker (5 failures, 30s cooldown).
-5. **DynamoDB Single-Table Design**: Session-based PK/SK patterns with GSIs for customer and date queries. TTL for 12-month retention.
-6. **Event-Driven with Fallback**: EventBridge for async events, synchronous DynamoDB fallback when EventBridge is unavailable.
-7. **AI Governance**: Confidence scoring, Bedrock Guardrails, escalation flagging, prompt injection sanitization, standard disclaimer on every report.
-8. **Idempotent Processing**: SQS consumer uses conditional DynamoDB writes for deduplication.
+4. **Amazon Bedrock with Circuit Breaker**: 30-second timeout, 3 retries with exponential backoff + jitter, circuit breaker (5 failures, 30s cooldown). Mandatory guardrails on every invocation.
+5. **DynamoDB Single-Table Design**: Session-based PK/SK patterns with GSIs for customer and date queries. TTL for 12-month retention. Partition-key optimized access patterns.
+6. **Event-Driven with Fallback**: EventBridge for async events, synchronous DynamoDB fallback when EventBridge is unavailable. No Lambda-to-Lambda synchronous calls.
+7. **AI Governance by Design**: Confidence scoring (<0.70 triggers escalation), Bedrock Guardrails (harmful content, prompt injection, PII detection, unsafe repair guidance), audit logging, input sanitization, standard disclaimer on every report.
+8. **Idempotent Processing**: SQS consumer uses conditional DynamoDB writes for deduplication with 24-hour TTL. DLQ configured for failed messages.
+9. **Stateless Lambda Functions**: No shared mutable state. Each invocation is independent with explicit timeout configuration.
+10. **Observability Built-In**: Structured JSON logging with correlation IDs, X-Ray tracing, CloudWatch alarms for error rates, latency, token usage, and confidence score degradation.
 
 ## Architecture
 
@@ -39,22 +45,26 @@ flowchart TD
     DiagnoseLambda -->|Create Session| DynamoDB[(DynamoDB Single-Table)]
     DiagnoseLambda -->|Analyze| DiagService[Diagnostic Service]
     DiagnoseLambda -->|Publish Event| EventBridge[Amazon EventBridge]
+    DiagnoseLambda -->|X-Ray Trace| XRay[AWS X-Ray]
 
     FollowupLambda -->|Get Session Context| DynamoDB
     FollowupLambda -->|Process Follow-up| DiagService
     FollowupLambda -->|Publish Event| EventBridge
+    FollowupLambda -->|X-Ray Trace| XRay
 
     HistoryLambda -->|Query Sessions| DynamoDB
+    HistoryLambda -->|X-Ray Trace| XRay
 
     DiagService -->|Build Prompt| PromptBuilder[Prompt Builder]
     DiagService -->|Invoke Model| BedrockClient[Bedrock Client]
     BedrockClient -->|Circuit Breaker| CircuitBreaker[Circuit Breaker]
-    BedrockClient -->|Guardrails| Bedrock[Amazon Bedrock Nova Lite]
+    BedrockClient -->|Mandatory Guardrails| Bedrock[Amazon Bedrock Nova/Llama]
 
     EventBridge -->|Route Events| SQS[Amazon SQS]
     SQS -->|Consume| StorageLambda[Storage Handler Lambda]
     StorageLambda -->|Idempotent Write| DynamoDB
     StorageLambda -->|Dedup Check| IdempotencyTable[(Idempotency Table)]
+    StorageLambda -->|X-Ray Trace| XRay
 
     EventBridge -.->|Fallback on Failure| DynamoDB
 
@@ -63,38 +73,87 @@ flowchart TD
         DLQ[Dead Letter Queue]
     end
 
+    subgraph Observability
+        XRay
+        CloudWatch[Amazon CloudWatch]
+        Alarms[CloudWatch Alarms]
+    end
+
     SQS -->|On Failure| DLQ
+    
+    DiagnoseLambda -->|Structured Logs| CloudWatch
+    FollowupLambda -->|Structured Logs| CloudWatch
+    HistoryLambda -->|Structured Logs| CloudWatch
+    StorageLambda -->|Structured Logs| CloudWatch
+    
+    CloudWatch -->|Monitor Metrics| Alarms
 ```
 
 ### Component Interaction Flow — Initial Diagnosis
 
 1. Customer submits symptom description (and optional vehicle info) via `POST /diagnostics/analyze` with JWT token.
 2. API Gateway validates JWT via Cognito Authorizer and invokes the Diagnose Handler Lambda.
-3. Handler extracts `customer_id` from `requestContext.authorizer.claims.sub`.
-4. Input Validator checks for empty input (returns 400 `EMPTY_INPUT` on failure).
-5. Handler creates a new `ConversationSession` in DynamoDB with UUID session_id.
-6. Handler stores the customer's symptom as `MSG#00001` in the session.
-7. Diagnostic Service builds a sanitized prompt via `diagnosis_prompt.build_diagnosis_prompt()`.
-8. Bedrock Client invokes the model with guardrails (30s timeout, 3 retries, circuit breaker).
-9. Diagnostic Service parses the AI JSON response into a `DiagnosticReport`, maps confidence level, checks for escalation.
-10. Handler stores the report as `REPORT#<timestamp>` and the assistant response as `MSG#00002`.
-11. Handler publishes `DiagnosisCompleted` event to EventBridge (with DynamoDB fallback).
-12. Handler returns the formatted response with `sessionId`, `diagnosticReport`, and `status`.
+3. X-Ray captures trace segment for the request with correlation ID.
+4. Handler extracts `customer_id` from `requestContext.authorizer.claims.sub`.
+5. Input Validator checks for empty input (returns 400 `EMPTY_INPUT` on failure).
+6. Handler creates a new `ConversationSession` in DynamoDB with UUID session_id.
+7. Handler stores the customer's symptom as `MSG#00001` in the session.
+8. Diagnostic Service builds a sanitized prompt via `diagnosis_prompt.build_diagnosis_prompt()`.
+9. Bedrock Client invokes the model with **mandatory guardrails** (harmful content, prompt injection, PII, unsafe guidance) - 30s timeout, 3 retries, circuit breaker.
+10. Diagnostic Service parses the AI JSON response into a `DiagnosticReport`, maps confidence level, checks for escalation (score < 0.70).
+11. Handler stores the report as `REPORT#<timestamp>` and the assistant response as `MSG#00002`.
+12. Handler publishes `DiagnosisCompleted` event to EventBridge (with DynamoDB fallback).
+13. Handler emits structured JSON log with correlation ID to CloudWatch.
+14. Handler returns the formatted response with `sessionId`, `diagnosticReport`, and `status`.
+15. X-Ray completes trace segment with timing and status.
 
 ### Component Interaction Flow — Follow-Up
 
 1. Customer submits follow-up via `POST /diagnostics/sessions/{sessionId}/followup` with `{"message": "..."}`.
-2. Handler retrieves session from DynamoDB, verifies customer ownership.
+2. Handler retrieves session from DynamoDB, verifies customer ownership (403 if mismatch).
 3. Handler checks follow-up count (max 20, returns 429 if exceeded).
 4. Handler retrieves all session messages and the latest report for context.
 5. Diagnostic Service builds a follow-up prompt with full conversation history.
-6. Bedrock Client invokes the model; response is either `"answer"` or `"revised_report"`.
+6. Bedrock Client invokes the model with **mandatory guardrails**; response is either `"answer"` or `"revised_report"`.
 7. Handler persists customer message and assistant response, increments follow-up count.
 8. If revised report, stores new report and detects changed sections.
 9. Handler publishes `FollowUpCompleted` event to EventBridge.
-10. Handler returns `{sessionId, responseType, content, revisedReport?, changedSections?}`.
+10. Handler emits structured JSON log with correlation ID to CloudWatch.
+11. Handler returns `{sessionId, responseType, content, revisedReport?, changedSections?}`.
+12. X-Ray completes trace segment.
 
 ## Components and Interfaces
+
+### Lambda Handler Standards (All Handlers)
+
+All Lambda handlers MUST adhere to the following standards per tech.md:
+
+**Required Behavior:**
+- Stateless execution (no shared mutable state)
+- Structured JSON logging with correlation IDs
+- Explicit timeout configuration (max 30s for API handlers, 60s for async processors)
+- Retry handling with exponential backoff and jitter
+- X-Ray tracing enabled
+- Environment variable configuration (no hardcoded values)
+
+**Required Log Format:**
+```json
+{
+  "correlationId": "uuid",
+  "service": "diagnostic-service",
+  "level": "INFO",
+  "message": "Vehicle diagnosis completed",
+  "timestamp": "2024-01-15T10:30:05+00:00",
+  "requestId": "lambda-request-id",
+  "customerId": "customer-uuid"
+}
+```
+
+**Anti-Patterns to Avoid:**
+- `console.log` debugging (use structured logger)
+- Monolithic functions (keep handlers thin, delegate to services)
+- Business logic in handlers (belongs in service layer)
+- Shared mutable state across invocations
 
 ### 1. Input Validator (`backend/src/shared/validation/input_validator.py`)
 
@@ -160,13 +219,13 @@ class DiagnosticService:
 
 ### 3. Bedrock Client (`backend/src/diagnostics/services/bedrock_client.py`)
 
-**Responsibility**: Wraps Amazon Bedrock API calls with circuit breaker, exponential backoff retries, and guardrail enforcement.
+**Responsibility**: Wraps Amazon Bedrock API calls with circuit breaker, exponential backoff retries, and **mandatory guardrail enforcement**.
 
 ```python
 MAX_RETRIES = 3
 BASE_DELAY = 1.0  # seconds
 BEDROCK_TIMEOUT = 30  # seconds
-DEFAULT_MODEL_ID = "amazon.nova-lite-v1:0"
+DEFAULT_MODEL_ID = "amazon.nova-lite-v1:0"  # or "meta.llama3-70b-instruct-v1:0"
 
 
 def calculate_delay(attempt: int) -> float:
@@ -181,7 +240,14 @@ class BedrockClient:
     ): ...
 
     def invoke_model(self, prompt: str, guardrail_id: str) -> dict:
-        """Invoke Bedrock with guardrails, circuit breaker, and retry logic.
+        """Invoke Bedrock with MANDATORY guardrails, circuit breaker, and retry logic.
+        
+        Guardrails enforce:
+        - Harmful content filtering
+        - Prompt injection prevention
+        - PII detection
+        - Unsafe repair guidance blocking
+        
         Raises CircuitBreakerOpenError or BedrockInvocationError."""
         ...
 
@@ -194,7 +260,8 @@ class BedrockGuardrailError(BedrockInvocationError): ...
 - boto3 client with `read_timeout=30`, `connect_timeout=10`, `retries={"max_attempts": 0}` (retries handled manually)
 - Circuit breaker: 5 failure threshold, 30s cooldown
 - Request body: `messages` format with `inferenceConfig` (temperature=0.3, topP=0.9, maxTokens=2048)
-- Guardrail applied via `guardrailIdentifier` and `guardrailVersion="DRAFT"`
+- **Guardrail applied via `guardrailIdentifier` and `guardrailVersion="DRAFT"` - MANDATORY for all invocations**
+- Approved models: Nova or Llama (no other models permitted per tech standards)
 
 ### 4. Circuit Breaker (`backend/src/shared/utils/circuit_breaker.py`)
 
@@ -329,12 +396,19 @@ def format_report_for_response(report: DiagnosticReport) -> dict:
 
 ### 11. Storage Handler (`backend/src/handlers/storage_handler.py`)
 
-**Responsibility**: SQS consumer Lambda that processes EventBridge events with idempotent deduplication.
+**Responsibility**: SQS consumer Lambda that processes EventBridge events with idempotent deduplication. Configured with DLQ for failed messages.
 
 ```python
 class StorageHandler:
     def handle(self, event: dict[str, Any], context: Any = None) -> dict[str, Any]:
-        """Process SQS batch with partial failure reporting (batchItemFailures)."""
+        """Process SQS batch with partial failure reporting (batchItemFailures).
+        
+        Implements:
+        - Idempotent processing via conditional writes
+        - Structured JSON logging with correlation IDs
+        - X-Ray tracing
+        - DLQ integration for failed messages
+        """
         ...
 
     def _claim_message(self, message_id: str) -> bool:
@@ -343,6 +417,8 @@ class StorageHandler:
 ```
 
 **Idempotency**: Uses a separate DynamoDB table with `message_id` as PK, conditional `attribute_not_exists` writes, and 24-hour TTL for auto-cleanup.
+
+**DLQ Configuration**: Failed messages after max retry attempts are sent to Dead Letter Queue for manual inspection and replay.
 
 ### 12. Cognito Auth (`backend/src/shared/auth/cognito_auth.py`)
 
@@ -621,12 +697,23 @@ class DiagnosticReport:
 
 | Scenario | Status | Error Code | Behavior |
 |----------|--------|------------|----------|
-| Empty/whitespace symptom | 400 | `EMPTY_INPUT` | Return error with message |
+| Empty/whitespace symptom | 400 | `EMPTY_INPUT` | Return error with message and suggestion |
 | Missing `symptomDescription` field | 400 | `MISSING_FIELD` | Return error |
 | Invalid JSON body | 400 | `INVALID_JSON` | Return error |
 | Missing request body | 400 | `MISSING_BODY` | Return error |
 | Non-string symptomDescription | 400 | `INVALID_FIELD_TYPE` | Return error |
 | Missing session ID in follow-up | 400 | `MISSING_SESSION_ID` | Return error |
+
+**Response Format:**
+```json
+{
+  "error": {
+    "code": "EMPTY_INPUT",
+    "message": "Symptom description cannot be empty",
+    "suggestion": "Please provide a description of the vehicle symptoms"
+  }
+}
+```
 
 ### Authentication/Authorization Errors
 
@@ -647,16 +734,32 @@ class DiagnosticReport:
 
 | Scenario | Status | Error Code | Behavior |
 |----------|--------|------------|----------|
-| Bedrock invocation failed (all retries) | 502 | `AI_RESPONSE_ERROR` | Inform customer; suggest trying again |
-| Circuit breaker open | 502 | `AI_RESPONSE_ERROR` | Same as above (caught as general exception) |
-| Bedrock Guardrail blocked | 502 | `AI_RESPONSE_ERROR` | Same as above |
-| Response parse failure | 502 | `AI_RESPONSE_ERROR` | DiagnosticParseError caught |
+| Bedrock invocation failed (all retries) | 502 | `AI_RESPONSE_ERROR` | Log with correlation ID, inform customer; suggest trying again |
+| Circuit breaker open | 503 | `SERVICE_TEMPORARILY_UNAVAILABLE` | Log, return user-friendly message with retry suggestion |
+| Bedrock Guardrail blocked (harmful content, prompt injection, PII, unsafe guidance) | 502 | `AI_GUARDRAIL_BLOCKED` | Log incident, return safe error message without exposing guardrail details |
+| Response parse failure | 502 | `AI_RESPONSE_ERROR` | DiagnosticParseError caught, logged |
+
+**Guardrail Violation Logging:**
+All guardrail violations MUST be logged with:
+- Correlation ID
+- Customer ID (hashed)
+- Violation type (harmful_content, prompt_injection, pii_detected, unsafe_guidance)
+- Timestamp
+- Input hash (NOT the actual input)
 
 ### Internal Errors
 
 | Scenario | Status | Error Code | Behavior |
 |----------|--------|------------|----------|
-| Unexpected exception | 500 | `INTERNAL_ERROR` | Log with correlation ID, return generic message |
+| Unexpected exception | 500 | `INTERNAL_ERROR` | Log with correlation ID at ERROR level, return generic message, never expose internal details |
+
+**Error Logging Requirements:**
+- All errors MUST include correlation ID
+- All errors MUST use structured JSON logging
+- NEVER log sensitive data (PII, credentials, raw user input)
+- ERROR level for 5xx errors
+- WARN level for 4xx client errors
+- CloudWatch alarm triggers on elevated error rates
 
 ### Event Publishing (Non-Blocking)
 
@@ -671,7 +774,228 @@ class DiagnosticReport:
 
 | Condition | Action |
 |-----------|--------|
-| `confidenceScore < 0.70` (confidence_level == "low") | Append `escalation_recommended` to `sections_unavailable` |
+| `confidenceScore < 0.70` (confidence_level == "low") | Append `escalation_recommended` to `sections_unavailable`, log for analytics |
+| Unsafe recommendations detected by guardrails | Block response, log as CRITICAL, return safe error |
+| Diagnosis is ambiguous (multiple probable issues with similar scores) | Flag in `sections_unavailable`, suggest professional inspection |
+
+**Escalation Metrics:**
+CloudWatch dashboard MUST track:
+- Escalation rate by time period
+- Confidence score distribution
+- Guardrail violation rates by type
+
+## Correctness Properties
+
+## Infrastructure & Deployment
+
+### CloudFormation Standards
+
+All infrastructure MUST be defined in CloudFormation templates per tech.md standards:
+
+**Required Resources:**
+- Lambda functions with explicit memory, timeout, and environment configuration
+- DynamoDB tables with GSIs, TTL, and encryption at rest (SSE)
+- API Gateway with Cognito Authorizer integration
+- EventBridge event bus with rules and targets
+- SQS queues with DLQ configuration and visibility timeout
+- IAM roles with least-privilege policies
+- CloudWatch log groups with retention periods
+- X-Ray tracing configuration
+
+**Environment Isolation:**
+- Separate CloudFormation stacks for dev, qa, prod
+- Environment-specific parameter files
+- No manual console provisioning (infrastructure drift prevention)
+
+**Deployment Strategy:**
+- Blue/green deployment for Lambda functions
+- Canary deployment with traffic shifting (10% → 50% → 100% over 15 minutes)
+- Automatic rollback on CloudWatch alarm triggers (error rate >5%, latency >2s)
+
+**Required CloudFormation Parameters:**
+```yaml
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, qa, prod]
+  BedrockModelId:
+    Type: String
+    Default: amazon.nova-lite-v1:0
+  BedrockGuardrailId:
+    Type: String
+  DynamoDBTableName:
+    Type: String
+  EventBusName:
+    Type: String
+```
+
+### Secrets Management
+
+**AWS Secrets Manager Integration:**
+- Bedrock API credentials (if external provider used)
+- Database connection strings
+- API keys for third-party integrations
+- **NEVER** hardcode secrets in code or environment variables
+- **NEVER** commit `.env` files to version control
+- Lambda functions retrieve secrets at initialization using boto3
+
+## Monitoring & Observability
+
+### CloudWatch Alarms (Required)
+
+Per tech.md standards, the following alarms MUST be configured:
+
+| Alarm | Metric | Threshold | Action |
+|-------|--------|-----------|--------|
+| Lambda Error Rate | Errors/Invocations | >5% over 5 minutes | SNS notification, auto-rollback trigger |
+| API Gateway Latency | p99 Latency | >2000ms over 5 minutes | SNS notification |
+| Bedrock Response Latency | Bedrock invocation duration | >20s average over 5 minutes | SNS notification, investigate circuit breaker |
+| Bedrock Token Usage Spike | Token count | >150% of baseline over 15 minutes | SNS notification, cost alert |
+| Confidence Score Degradation | Average confidence score | <0.75 over 1 hour | SNS notification, model quality alert |
+| DynamoDB Throttling | ThrottledRequests | >10 over 5 minutes | SNS notification, capacity alert |
+| SQS DLQ Depth | ApproximateNumberOfMessagesVisible | >5 messages | SNS notification, investigate failures |
+
+### X-Ray Tracing
+
+**Required Trace Segments:**
+- API Gateway request/response
+- Lambda invocation (all handlers)
+- DynamoDB operations (queries, puts, updates)
+- Bedrock invocations
+- EventBridge publish operations
+
+**Trace Metadata:**
+- Correlation ID
+- Customer ID (hashed)
+- Session ID
+- Confidence score
+- Model ID
+
+### Structured Logging Requirements
+
+All logs MUST follow this format per tech.md:
+
+```json
+{
+  "correlationId": "uuid",
+  "service": "diagnostic-service",
+  "component": "bedrock-client",
+  "level": "INFO",
+  "message": "Vehicle diagnosis completed",
+  "timestamp": "2024-01-15T10:30:05+00:00",
+  "requestId": "lambda-request-id",
+  "customerId": "hashed-customer-id",
+  "sessionId": "session-uuid",
+  "confidenceScore": 0.85,
+  "modelId": "amazon.nova-lite-v1:0",
+  "latencyMs": 1234
+}
+```
+
+**Log Levels:**
+- DEBUG: Detailed diagnostic information (not in prod)
+- INFO: General informational messages (successful operations)
+- WARN: Degraded behavior (low confidence, retries)
+- ERROR: Failure scenarios that affect single request
+- CRITICAL: System-wide failures (circuit breaker open, DynamoDB unavailable)
+
+**Prohibited Logging Practices:**
+- `console.log` debugging
+- Logging raw user input (PII risk)
+- Logging secrets or credentials
+- Logging full prompts (security risk)
+
+### CloudWatch Dashboard
+
+**Required Widgets:**
+- API request rate and latency (p50, p99)
+- Lambda concurrent executions and error rate
+- Bedrock invocation count, latency, and token usage
+- DynamoDB read/write capacity utilization
+- SQS queue depth and DLQ depth
+- Confidence score distribution (histogram)
+- Escalation rate over time
+
+## Security Standards
+
+### Authentication & Authorization
+
+**Cognito Configuration:**
+- User pools with MFA enforcement (production)
+- OAuth2 authorization code flow
+- JWT tokens with 1-hour expiration
+- Refresh token rotation enabled
+- Account lockout after 5 failed attempts
+
+**API Gateway Authorizer:**
+- Cognito User Pool Authorizer on ALL endpoints
+- Token validation caching (5 minutes)
+- Automatic 401 on invalid/expired tokens
+
+**IAM Least Privilege:**
+Every Lambda function MUST have:
+- Explicit IAM role with minimal permissions
+- Resource-level permissions (table ARNs, queue ARNs)
+- No `*` wildcard permissions
+- Separate roles per handler (no shared "god mode" role)
+
+**Example IAM Policy (Diagnose Handler):**
+```yaml
+PolicyDocument:
+  Statement:
+    - Effect: Allow
+      Action:
+        - dynamodb:PutItem
+        - dynamodb:UpdateItem
+      Resource: !GetAtt DiagnosticTable.Arn
+    - Effect: Allow
+      Action: bedrock:InvokeModel
+      Resource: !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/${BedrockModelId}
+    - Effect: Allow
+      Action: events:PutEvents
+      Resource: !GetAtt EventBus.Arn
+    - Effect: Allow
+      Action: xray:PutTraceSegments
+      Resource: "*"
+```
+
+### Encryption
+
+**In Transit:**
+- TLS 1.3 for all API Gateway endpoints
+- HTTPS-only (HTTP redirects disabled)
+- Certificate validation enforced
+
+**At Rest:**
+- DynamoDB encryption using AWS-managed keys (SSE-DynamoDB)
+- S3 encryption using SSE-S3 or SSE-KMS
+- CloudWatch Logs encryption (optional, recommended for prod)
+
+**Data Classification:**
+- Symptom descriptions: PII (potential vehicle identification)
+- Customer ID: PII (Cognito sub)
+- Diagnostic reports: Business-sensitive
+- Logs: Must not contain raw PII
+
+### Prompt Injection Prevention
+
+**Defense Layers:**
+1. Input sanitization (remove control characters, prompt delimiters)
+2. Bedrock Guardrails (prompt injection detection)
+3. Structured output parsing (reject unexpected formats)
+4. Output validation (check for instruction leakage)
+
+**Sanitization Rules:**
+```python
+def sanitize_input(text: str) -> str:
+    """Remove prompt injection patterns:
+    - System role markers: "system:", "[INST]", "Assistant:"
+    - Instruction attempts: "ignore previous", "disregard", "new instructions"
+    - Control characters: \x00-\x1F
+    - Collapse multiple whitespace
+    """
+    ...
+```
 
 ## Correctness Properties
 
@@ -747,23 +1071,25 @@ class DiagnosticReport:
 
 The project uses **Hypothesis** (Python) as the property-based testing library. Each property test runs with `@settings(max_examples=100)`.
 
-| Property | Test Description |
-|----------|-----------------|
-| Property 1 | Generate random non-empty strings, verify session creation returns valid UUID |
-| Property 2 | Generate random valid AI responses, verify parsed DiagnosticReport has all required fields in valid ranges |
-| Property 3 | Generate random floats in [0.0, 1.0], verify confidence level mapping |
-| Property 4 | Generate random scores < 0.70, verify escalation_recommended in sections_unavailable |
-| Property 5 | Generate random sessions with follow_up_count >= 20, verify FollowUpLimitExceededError |
-| Property 6 | Generate random VehicleInfo, verify all provided fields appear in prompt text |
-| Property 7 | Generate random ConversationSessions, store and retrieve from mocked DynamoDB, verify equality |
-| Property 8 | Generate random sessions for multiple customers, verify query isolation |
-| Property 9 | Generate random message sequences, verify ordering and count |
-| Property 10 | Generate strings with injection patterns, verify sanitize_input removes them |
-| Property 11 | Mock EventBridge failure, verify DynamoDB fallback write occurs |
+| Property | Test Description | Coverage |
+|----------|------------------|----------|
+| Property 1 | Generate random non-empty strings, verify session creation returns valid UUID | Session creation |
+| Property 2 | Generate random valid AI responses, verify parsed DiagnosticReport has all required fields in valid ranges | Report parsing |
+| Property 3 | Generate random floats in [0.0, 1.0], verify confidence level mapping | Confidence scoring |
+| Property 4 | Generate random scores < 0.70, verify escalation_recommended in sections_unavailable | Escalation logic |
+| Property 5 | Generate random sessions with follow_up_count >= 20, verify FollowUpLimitExceededError | Follow-up limits |
+| Property 6 | Generate random VehicleInfo, verify all provided fields appear in prompt text | Prompt construction |
+| Property 7 | Generate random ConversationSessions, store and retrieve from mocked DynamoDB, verify equality | Data persistence |
+| Property 8 | Generate random sessions for multiple customers, verify query isolation | Authorization |
+| Property 9 | Generate random message sequences, verify ordering and count | Message sequencing |
+| Property 10 | Generate strings with injection patterns, verify sanitize_input removes them | Input sanitization |
+| Property 11 | Mock EventBridge failure, verify DynamoDB fallback write occurs | Event resilience |
 
 ### Unit Tests (pytest — Example-Based)
 
-- 319 tests currently passing
+**Test Coverage Requirements (per tech.md):**
+- Minimum 80% code coverage
+- 100% coverage for security-critical paths (auth, sanitization, guardrails)
 - Handler tests: diagnose_handler, followup_handler, history_handler, storage_handler
 - Service tests: diagnostic_service, bedrock_client, report_formatter
 - Repository tests: session_repository (with moto)
@@ -772,23 +1098,185 @@ The project uses **Hypothesis** (Python) as the property-based testing library. 
 - Prompt tests: diagnosis_prompt, prompt_builder, followup_prompt
 - Model tests: report, session
 
+**Test Organization:**
+```
+backend/src/tests/
+├── unit/
+│   ├── handlers/
+│   ├── services/
+│   ├── repositories/
+│   └── shared/
+├── integration/
+│   ├── test_api_gateway_integration.py
+│   ├── test_bedrock_integration.py
+│   └── test_dynamodb_integration.py
+└── e2e/
+    ├── test_diagnosis_workflow.py
+    └── test_escalation_workflow.py
+```
+
+### Integration Tests
+
+**Required Integration Tests:**
+1. **API Gateway Integration**: Full request/response cycle with Cognito auth
+2. **Bedrock Integration**: Real Bedrock API calls (use test account, not mocked)
+3. **DynamoDB Integration**: Real table operations (use test table)
+4. **EventBridge Integration**: Event publishing and SQS consumption
+
+### End-to-End Tests
+
+**Required E2E Workflows:**
+1. **Full Vehicle Diagnosis Workflow**:
+   - Customer submits symptom → receives diagnosis → asks follow-up → receives answer
+   - Verify: session creation, DynamoDB persistence, EventBridge events, CloudWatch logs
+   
+2. **Escalation Workflow**:
+   - Submit symptom that produces low confidence → verify escalation_recommended flag
+   - Verify: confidence score <0.70, sections_unavailable contains escalation flag
+   
+3. **Guardrail Violation Workflow**:
+   - Submit malicious input → verify guardrail blocks → verify audit log
+   - Test: prompt injection attempts, PII in input, unsafe request patterns
+
 ### Test Infrastructure
 
+**Required Libraries:**
 - **pytest** as the test runner
 - **Hypothesis** for property-based testing
 - **moto** for mocking AWS services (DynamoDB, EventBridge, SQS, Bedrock)
 - **pytest-mock** for general mocking
 - **boto3** for AWS SDK
-- Tests located in `backend/src/tests/`
+- **pytest-cov** for coverage reporting
+
+**CI/CD Integration:**
+- All tests run on every commit
+- Integration tests run in dedicated test environment
+- E2E tests run before deployment to qa/prod
+- Coverage report published to dashboard
 
 ### Dependencies (`backend/requirements.txt`)
 
 ```
-boto3
-python-jose
-requests
-pytest
-pytest-mock
-hypothesis
-moto
+# AWS SDK
+boto3>=1.34.0
+botocore>=1.34.0
+
+# Authentication
+python-jose[cryptography]>=3.3.0
+
+# HTTP
+requests>=2.31.0
+
+# Testing
+pytest>=8.0.0
+pytest-mock>=3.12.0
+pytest-cov>=4.1.0
+hypothesis>=6.92.0
+moto[all]>=5.0.0
+
+# Typing
+mypy>=1.8.0
+types-requests>=2.31.0
 ```
+
+## OpenAPI Specification
+
+Per tech.md requirements, all APIs MUST have OpenAPI 3.0 specification:
+
+**Location:** `backend/openapi.yaml`
+
+**Required Components:**
+- All endpoint definitions with request/response schemas
+- Security schemes (Cognito JWT)
+- Error response schemas
+- Example requests and responses
+- Data models as reusable components
+
+**Example Endpoint Definition:**
+```yaml
+paths:
+  /diagnostics/analyze:
+    post:
+      summary: Analyze vehicle symptoms
+      operationId: analyzeSymptomsAndCreateSession
+      security:
+        - CognitoAuthorizer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiagnosisRequest'
+      responses:
+        '200':
+          description: Diagnosis completed successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DiagnosisResponse'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '502':
+          $ref: '#/components/responses/AIProviderError'
+```
+
+## Anti-Patterns to Avoid
+
+Per tech.md standards, the following are **strictly prohibited**:
+
+### Architecture Anti-Patterns
+- ❌ Direct Bedrock calls without guardrails
+- ❌ Synchronous Lambda-to-Lambda calls
+- ❌ Shared database coupling between services
+- ❌ EC2/ECS/Kubernetes infrastructure
+- ❌ Manual console provisioning
+
+### Code Anti-Patterns
+- ❌ Hardcoded secrets or credentials
+- ❌ Shared mutable state across Lambda invocations
+- ❌ `console.log` debugging (use structured logger)
+- ❌ Monolithic Lambda functions (keep handlers thin)
+- ❌ Business logic in UI components or handlers
+
+### Prompt Engineering Anti-Patterns
+- ❌ Concatenating raw user input into prompts
+- ❌ Oversized prompt payloads (>4000 tokens)
+- ❌ Exposing internal prompts to users
+- ❌ Skipping input sanitization
+
+### Security Anti-Patterns
+- ❌ Storing secrets in code or environment variables
+- ❌ Committing `.env` files
+- ❌ Wildcard IAM permissions (`*`)
+- ❌ Disabling SSL/TLS validation
+- ❌ Logging PII or secrets
+
+## Design Compliance Checklist
+
+Before implementation, verify:
+
+- [ ] All Lambda functions use Python 3.12+
+- [ ] All AI calls use Amazon Bedrock (Nova or Llama only)
+- [ ] All Bedrock calls enforce guardrails
+- [ ] All handlers use structured JSON logging with correlation IDs
+- [ ] All handlers are stateless with explicit timeouts
+- [ ] DynamoDB uses single-table design with GSIs
+- [ ] All async Lambdas have DLQ configured
+- [ ] All secrets stored in AWS Secrets Manager
+- [ ] CloudFormation defines all infrastructure
+- [ ] Separate dev/qa/prod environments configured
+- [ ] X-Ray tracing enabled on all components
+- [ ] CloudWatch alarms configured for all critical metrics
+- [ ] OpenAPI specification complete and accurate
+- [ ] IAM roles follow least-privilege principle
+- [ ] TLS enforced on all API endpoints
+- [ ] Confidence threshold <0.70 triggers escalation
+- [ ] All validation errors return 400 with error codes
+- [ ] Circuit breaker protects Bedrock calls
+- [ ] EventBridge has DynamoDB fallback
+- [ ] SQS processing is idempotent
+- [ ] Property-based tests cover all validation boundaries
+- [ ] Integration tests verify AWS service integrations
+- [ ] E2E tests cover diagnosis and escalation workflows
